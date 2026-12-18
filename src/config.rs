@@ -72,6 +72,20 @@ pub struct Multiplexer {
     /// Title bars on panes. Floating panes move by theirs, so without them
     /// floats stay where they open.
     pub title_bars: bool,
+    /// Where the widget pane sits, on every tab.
+    pub widget_corner: Corner,
+    /// Widget size in points, shrunk to fit a smaller workspace.
+    pub widget_width: f32,
+    pub widget_height: f32,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Corner {
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
 }
 
 /// What a `[keys]` entry runs: a built-in action, or `plugin:<id>/<command>`.
@@ -119,6 +133,9 @@ pub enum Action {
     NewPane,
     ToggleFloating,
     ToggleFloats,
+    ToggleWidget,
+    FocusWidget,
+    PinWidget,
     NextPane,
     PreviousPane,
     FocusLeft,
@@ -158,6 +175,9 @@ impl Default for Multiplexer {
             floating_max_height: 640.0,
             corner_radius: crate::theme::CORNER_RADIUS,
             title_bars: true,
+            widget_corner: Corner::TopRight,
+            widget_width: 400.0,
+            widget_height: 240.0,
         }
     }
 }
@@ -189,6 +209,8 @@ impl Default for Config {
             env: BTreeMap::new(),
             keys: [
                 ("Alt+F", Action::ToggleFloats),
+                ("Alt+W", Action::ToggleWidget),
+                ("Alt+Shift+W", Action::FocusWidget),
                 ("Alt+M", Action::NewPane),
                 ("Alt+H", Action::FocusLeft),
                 ("Alt+J", Action::FocusDown),
@@ -316,6 +338,15 @@ impl Config {
             ensure!(
                 (160.0..=16384.0).contains(&points),
                 "floating maximums must be 160..16384 points"
+            );
+        }
+        for points in [
+            config.multiplexer.widget_width,
+            config.multiplexer.widget_height,
+        ] {
+            ensure!(
+                (80.0..=16384.0).contains(&points),
+                "widget dimensions must be 80..16384 points"
             );
         }
         config.theme()?;
@@ -449,6 +480,8 @@ mod tests {
             "[keys]\n'Alt+B' = 'plugin:missing/show-files'",
             "[multiplexer]\nfloating_width = 2",
             "[multiplexer]\ncorner_radius = -1",
+            "[multiplexer]\nwidget_corner = 'center'",
+            "[multiplexer]\nwidget_width = 10",
         ] {
             assert!(Config::parse(text).is_err(), "accepted {text}");
         }
@@ -495,6 +528,8 @@ mod tests {
         let config = Config::default();
         for (binding, action) in [
             ("Alt+F", Action::ToggleFloats),
+            ("Alt+W", Action::ToggleWidget),
+            ("Alt+Shift+W", Action::FocusWidget),
             ("Alt+M", Action::NewPane),
             ("Alt+H", Action::FocusLeft),
             ("Alt+J", Action::FocusDown),

@@ -91,7 +91,7 @@ incompatible changes; Slerm rejects bundles built for another API version.
 
 | Method | Purpose |
 | --- | --- |
-| `getState()` | Read tabs, panes, titles, focus, floating state, and zoom |
+| `getState()` | Read tabs, panes, titles, focus, floating state, zoom, and the widget pane |
 | `execute({ action })` | Execute a built-in pane, tab, clipboard, or settings action |
 | `focusPane({ pane })`, `focusTab({ tab })` | Focus by ID from `getState()` |
 | `readTerminal({ pane })` | Read a plain-text screen and scrollback snapshot, up to 128 KiB |

@@ -100,6 +100,16 @@ pub struct State {
     #[ts(type = "number | null")]
     pub active_tab: Option<u64>,
     pub tabs: Vec<TabState>,
+    /// The pane pinned to a corner of every tab. It is not listed in any tab.
+    pub widget: Option<WidgetState>,
+}
+
+#[derive(Clone, Debug, Serialize, TS)]
+pub struct WidgetState {
+    pub pane: PaneState,
+    pub visible: bool,
+    /// Whether it has keyboard focus, rather than the active tab's active pane.
+    pub focused: bool,
 }
 
 #[derive(Clone, Debug, Serialize, TS)]
@@ -463,6 +473,7 @@ pub fn typescript() -> String {
         Results::decl(&config),
         State::decl(&config),
         TabState::decl(&config),
+        WidgetState::decl(&config),
         PaneState::decl(&config),
         FsOperation::decl(&config),
         FsResults::decl(&config),

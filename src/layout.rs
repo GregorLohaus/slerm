@@ -212,6 +212,22 @@ impl Tab {
         ids.extend_from_slice(&self.floats);
         ids
     }
+    /// Tile `id` beside the active pane, or beside the first tile when a floating
+    /// pane is active, and focus it.
+    pub fn tile(&mut self, id: PaneId, axis: Axis) {
+        if let Some(root) = &mut self.root {
+            let target = if self.floats.contains(&self.active) {
+                root.first()
+            } else {
+                self.active
+            };
+            root.split(target, id, axis);
+        } else {
+            self.root = Some(Layout::Pane(id));
+        }
+        self.active = id;
+        self.zoomed = false;
+    }
     pub fn detach(&mut self, id: PaneId) {
         self.root = self.root.take().and_then(|r| r.remove(id));
         self.floats.retain(|p| *p != id);

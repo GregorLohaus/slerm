@@ -2,15 +2,25 @@
 
 export const apiVersion = 1 as const;
 
-export type Action = "split_right" | "split_down" | "new_floating" | "new_pane" | "toggle_floating" | "toggle_floats" | "next_pane" | "previous_pane" | "focus_left" | "focus_down" | "focus_up" | "focus_right" | "close_pane" | "zoom_pane" | "new_tab" | "next_tab" | "previous_tab" | "reload_config" | "copy" | "paste" | "open_scrollback";
+export type Action = "split_right" | "split_down" | "new_floating" | "new_pane" | "toggle_floating" | "toggle_floats" | "toggle_widget" | "focus_widget" | "pin_widget" | "next_pane" | "previous_pane" | "focus_left" | "focus_down" | "focus_up" | "focus_right" | "close_pane" | "zoom_pane" | "new_tab" | "next_tab" | "previous_tab" | "reload_config" | "copy" | "paste" | "open_scrollback";
 
 export type Operation = { "method": "getState", "params": Record<symbol, never> } | { "method": "execute", "params": { action: Action, } } | { "method": "focusPane", "params": { pane: number, } } | { "method": "focusTab", "params": { tab: number, } } | { "method": "readTerminal", "params": { pane: number, } } | { "method": "writeTerminal", "params": { pane: number, text: string, } } | { "method": "openTerminal", "params": { program: string, args: Array<string>, cwd: string, } } | { "method": "registerCommand", "params": { command: PluginCommand, } } | { "method": "unregisterCommand", "params": { command: string, } } | { "method": "setPanel", "params": { panel: Panel, } } | { "method": "removePanel", "params": { panel: string, } } | { "method": "focusPanel", "params": { panel: string, control?: string, } } | { "method": "navigate", "params": { panel: string, control: string, to: Navigation, } } | { "method": "reportError", "params": { message: string, } };
 
 export type Results = { getState: State, execute: null, focusPane: null, focusTab: null, readTerminal: string, writeTerminal: null, openTerminal: PaneState, registerCommand: null, unregisterCommand: null, setPanel: null, removePanel: null, focusPanel: null, navigate: null, reportError: null, };
 
-export type State = { activeTab: number | null, tabs: Array<TabState>, };
+export type State = { activeTab: number | null, tabs: Array<TabState>, 
+/**
+ * The pane pinned to a corner of every tab. It is not listed in any tab.
+ */
+widget: WidgetState | null, };
 
 export type TabState = { id: number, activePane: number, floatsVisible: boolean, zoomed: boolean, panes: Array<PaneState>, };
+
+export type WidgetState = { pane: PaneState, visible: boolean, 
+/**
+ * Whether it has keyboard focus, rather than the active tab's active pane.
+ */
+focused: boolean, };
 
 export type PaneState = { id: number, title: string, floating: boolean, exited: boolean, cwd: string | null, 
 /**

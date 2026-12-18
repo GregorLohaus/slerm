@@ -72,6 +72,11 @@ corner_radius = 5
 # Title bars on panes. Floating panes move by theirs, so without them floats
 # stay where they open (they can still be resized).
 title_bars = true
+# The widget is one pane pinned to a corner above the others, on every tab:
+# "top_left", "top_right", "bottom_left" or "bottom_right", sized in points.
+widget_corner = "top_right"
+widget_width = 400
+widget_height = 240
 
 # Environment for panes and plugin processes. $NAME and ${NAME} expand from
 # Slerm's environment, which is minimal for apps started from the Dock or Finder.
@@ -82,6 +87,10 @@ title_bars = true
 # Providing [keys] replaces the entire default map.
 [keys]
 "Alt+F" = "toggle_floats"
+# Show or hide the widget, opening one if there is none, and focus or leave it.
+# "pin_widget" turns the active pane into the widget, or docks the focused widget.
+"Alt+W" = "toggle_widget"
+"Alt+Shift+W" = "focus_widget"
 "Alt+M" = "new_pane"
 "Alt+H" = "focus_left"
 # With floating panes shown, J/K cycle forward/backward through them.

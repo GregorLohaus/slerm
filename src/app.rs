@@ -3,7 +3,7 @@ use crate::{
     input,
     layout::{Axis, Direction, Layout, PaneId, Tab},
     pane::{self, Pane},
-    plugin_api::{Event, Operation, PaneState, PanelPlacement, State, TabState},
+    plugin_api::{Event, Operation, PaneState, PanelPlacement, State, TabState, WidgetState},
     plugins::{self, Host},
     theme::{self, Theme},
 };
@@ -14,12 +14,29 @@ use std::{
     path::PathBuf,
 };
 
+/// A pane pinned to a corner of the workspace on every tab, above everything in
+/// it. It belongs to no tab.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Widget {
+    pane: PaneId,
+    focus: WidgetFocus,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum WidgetFocus {
+    Hidden,
+    Shown,
+    /// Shown, and taking the keyboard instead of the tab's active pane.
+    Focused,
+}
+
 pub struct App {
     config: Config,
     theme: Theme,
     config_path: PathBuf,
     panes: BTreeMap<PaneId, Pane>,
     tabs: Vec<Tab>,
+    widget: Option<Widget>,
     current: usize,
     next_id: u64,
     error: Option<String>,
@@ -83,6 +100,7 @@ impl App {
             config_path,
             panes: BTreeMap::from([(1, pane)]),
             tabs: vec![Tab::new(1, 1)],
+            widget: None,
             current: 0,
             next_id: 2,
             error: (!errors.is_empty()).then(|| errors.join("\n")),
@@ -100,13 +118,57 @@ impl App {
         let cwd = self
             .tabs
             .get(self.current)
-            .and_then(|tab| self.panes.get(&tab.active))
+            .and_then(|tab| self.panes.get(&self.focused_widget().unwrap_or(tab.active)))
             .and_then(Pane::cwd);
         let pane = Pane::new(&self.config, &self.theme, ctx, cwd.as_deref())?;
         let id = self.next_id;
         self.next_id += 1;
         self.panes.insert(id, pane);
         Ok(id)
+    }
+
+    fn focused_widget(&self) -> Option<PaneId> {
+        self.widget
+            .filter(|widget| widget.focus == WidgetFocus::Focused)
+            .map(|widget| widget.pane)
+    }
+
+    /// The pane that takes the keyboard: the focused widget, or else the current
+    /// tab's active pane, which may be a hidden floating pane.
+    fn active_pane(&self) -> PaneId {
+        self.focused_widget()
+            .unwrap_or(self.tabs[self.current].active)
+    }
+
+    fn active_visible(&self) -> bool {
+        let tab = &self.tabs[self.current];
+        self.focused_widget().is_some() || tab.is_visible(tab.active)
+    }
+
+    /// Hand the keyboard back to the current tab, leaving the widget on screen.
+    fn blur_widget(&mut self) {
+        if let Some(widget) = &mut self.widget
+            && widget.focus == WidgetFocus::Focused
+        {
+            widget.focus = WidgetFocus::Shown;
+        }
+    }
+
+    /// Show `pane` as the widget and give it the keyboard.
+    fn focus_widget(&mut self, pane: PaneId, ctx: &egui::Context) {
+        self.widget = Some(Widget {
+            pane,
+            focus: WidgetFocus::Focused,
+        });
+        ctx.memory_mut(|memory| memory.request_focus(egui::Id::new("keys")));
+        ctx.request_repaint();
+    }
+
+    /// Move the widget, if any, into the current tab as a tiled pane.
+    fn dock_widget(&mut self) {
+        if let Some(widget) = self.widget.take() {
+            self.tabs[self.current].tile(widget.pane, Axis::Horizontal);
+        }
     }
 
     /// Switches theme for this session. Every open pane is retinted, since a
@@ -171,6 +233,7 @@ impl App {
     fn focus(&mut self, target: Target, ctx: &egui::Context) {
         match target {
             Target::Pane(id) => {
+                self.blur_widget();
                 self.tabs[self.current].active = id;
                 ctx.memory_mut(|memory| memory.request_focus(egui::Id::new("keys")));
             }
@@ -249,14 +312,14 @@ impl App {
     }
 
     fn action(&mut self, action: Action, ctx: &egui::Context) -> Result<()> {
-        let active = self.tabs[self.current].active;
+        let active = self.active_pane();
         match action {
             Action::NewPane => {
                 let tab = &self.tabs[self.current];
                 let action = if tab.floats_visible && !tab.floats.is_empty() {
                     Action::NewFloating
                 } else {
-                    let rect = self.panes[&active].last_rect;
+                    let rect = self.panes[&tab.active].last_rect;
                     if rect.is_positive() && rect.height() > rect.width() {
                         Action::SplitDown
                     } else {
@@ -267,35 +330,36 @@ impl App {
             }
             Action::SplitRight | Action::SplitDown => {
                 let id = self.spawn(ctx)?;
-                let tab = &mut self.tabs[self.current];
+                self.blur_widget();
                 let axis = if action == Action::SplitRight {
                     Axis::Horizontal
                 } else {
                     Axis::Vertical
                 };
-                if let Some(root) = &mut tab.root {
-                    root.split(
-                        if tab.floats.contains(&active) {
-                            root.first()
-                        } else {
-                            active
-                        },
-                        id,
-                        axis,
-                    );
-                } else {
-                    tab.root = Some(Layout::Pane(id));
-                }
-                tab.active = id;
-                tab.zoomed = false;
+                self.tabs[self.current].tile(id, axis);
             }
             Action::NewFloating => {
                 let id = self.spawn(ctx)?;
+                self.blur_widget();
                 let tab = &mut self.tabs[self.current];
                 tab.floats.push(id);
                 tab.active = id;
                 tab.floats_visible = true;
                 tab.zoomed = false;
+            }
+            // With the widget focused: floating docks it, zooming does nothing, and
+            // moving focus returns to the tab.
+            Action::ToggleFloating if self.focused_widget().is_some() => self.dock_widget(),
+            Action::ZoomPane if self.focused_widget().is_some() => {}
+            Action::FocusLeft
+            | Action::FocusDown
+            | Action::FocusUp
+            | Action::FocusRight
+            | Action::NextPane
+            | Action::PreviousPane
+                if self.focused_widget().is_some() && self.focused_panel().is_none() =>
+            {
+                self.blur_widget()
             }
             Action::ToggleFloating => {
                 let tab = &mut self.tabs[self.current];
@@ -316,7 +380,49 @@ impl App {
                 if self.tabs[self.current].floats.is_empty() {
                     self.action(Action::NewFloating, ctx)?;
                 } else {
+                    self.blur_widget();
                     self.tabs[self.current].toggle_floats();
+                }
+            }
+            Action::ToggleWidget => match &mut self.widget {
+                // Showing it leaves the keyboard alone: it is mostly there to be read.
+                Some(widget) => {
+                    widget.focus = if widget.focus == WidgetFocus::Hidden {
+                        WidgetFocus::Shown
+                    } else {
+                        WidgetFocus::Hidden
+                    }
+                }
+                None => {
+                    let id = self.spawn(ctx)?;
+                    self.focus_widget(id, ctx);
+                }
+            },
+            Action::FocusWidget => {
+                if self.focused_widget().is_some() {
+                    self.blur_widget();
+                } else {
+                    let id = match self.widget {
+                        Some(widget) => widget.pane,
+                        None => self.spawn(ctx)?,
+                    };
+                    self.focus_widget(id, ctx);
+                }
+            }
+            Action::PinWidget => {
+                if self.focused_widget().is_some() {
+                    self.dock_widget();
+                } else {
+                    if self.widget.is_some() {
+                        // The previous widget takes the pane's place in the tab.
+                        self.dock_widget();
+                    } else if self.tabs[self.current].ids() == [active] {
+                        // Do not leave the tab empty.
+                        let id = self.spawn(ctx)?;
+                        self.tabs[self.current].tile(id, Axis::Horizontal);
+                    }
+                    self.detach(active, self.panes[&active].last_rect);
+                    self.focus_widget(active, ctx);
                 }
             }
             Action::FocusLeft | Action::FocusDown | Action::FocusUp | Action::FocusRight => {
@@ -340,11 +446,16 @@ impl App {
             }
             Action::NewTab => {
                 let id = self.spawn(ctx)?;
+                self.blur_widget();
                 self.tabs.push(Tab::new(id, id));
                 self.current = self.tabs.len() - 1;
             }
-            Action::NextTab => self.current = (self.current + 1) % self.tabs.len(),
+            Action::NextTab => {
+                self.blur_widget();
+                self.current = (self.current + 1) % self.tabs.len()
+            }
             Action::PreviousTab => {
+                self.blur_widget();
                 self.current = (self.current + self.tabs.len() - 1) % self.tabs.len()
             }
             Action::ReloadConfig => {
@@ -379,8 +490,23 @@ impl App {
         let closed_rect = self
             .panes
             .remove(&id)
-            .map(|pane| pane.last_rect)
-            .filter(|rect| rect.is_positive() && rect.is_finite());
+            .map_or(Rect::NOTHING, |pane| pane.last_rect);
+        if self.widget.is_some_and(|widget| widget.pane == id) {
+            self.widget = None;
+            return;
+        }
+        self.detach(id, closed_rect);
+        self.tabs.retain(|t| !t.ids().is_empty());
+        self.current = self.current.min(self.tabs.len().saturating_sub(1));
+        if self.tabs.is_empty() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+
+    /// Take a pane that was at `rect` out of its tab, moving focus to the nearest
+    /// one left. This can leave the tab empty.
+    fn detach(&mut self, id: PaneId, rect: Rect) {
+        let closed_rect = Some(rect).filter(|rect| rect.is_positive() && rect.is_finite());
         for tab in &mut self.tabs {
             if !tab.ids().contains(&id) {
                 continue;
@@ -417,15 +543,27 @@ impl App {
                 }
             }
         }
-        self.tabs.retain(|t| !t.ids().is_empty());
-        self.current = self.current.min(self.tabs.len().saturating_sub(1));
-        if self.tabs.is_empty() {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
+    fn pane_state(&self, id: PaneId, floating: bool) -> PaneState {
+        let pane = &self.panes[&id];
+        PaneState {
+            id,
+            floating,
+            title: pane.terminal.title().unwrap_or("").into(),
+            exited: pane.dead,
+            cwd: pane.cwd().and_then(|path| path.to_str().map(str::to_owned)),
+            program: pane.pty.program(),
         }
     }
 
     fn plugin_state(&self) -> State {
         State {
+            widget: self.widget.map(|widget| WidgetState {
+                pane: self.pane_state(widget.pane, false),
+                visible: widget.focus != WidgetFocus::Hidden,
+                focused: widget.focus == WidgetFocus::Focused,
+            }),
             active_tab: self.tabs.get(self.current).map(|tab| tab.id),
             tabs: self
                 .tabs
@@ -438,16 +576,7 @@ impl App {
                     panes: tab
                         .ids()
                         .iter()
-                        .map(|id| PaneState {
-                            id: *id,
-                            floating: tab.floats.contains(id),
-                            title: self.panes[id].terminal.title().unwrap_or("").into(),
-                            exited: self.panes[id].dead,
-                            cwd: self.panes[id]
-                                .cwd()
-                                .and_then(|path| path.to_str().map(str::to_owned)),
-                            program: self.panes[id].pty.program(),
-                        })
+                        .map(|id| self.pane_state(*id, tab.floats.contains(id)))
                         .collect(),
                 })
                 .collect(),
@@ -488,20 +617,10 @@ impl App {
                 let id = self.next_id;
                 self.next_id += 1;
                 self.panes.insert(id, pane);
+                self.blur_widget();
                 let tab = &mut self.tabs[self.current];
-                let target = if tab.floats.contains(&tab.active) {
-                    tab.root.as_ref().map(Layout::first)
-                } else {
-                    Some(tab.active)
-                };
-                if let Some(root) = &mut tab.root {
-                    root.split(target.unwrap(), id, Axis::Horizontal);
-                } else {
-                    tab.root = Some(Layout::Pane(id));
-                }
-                tab.active = id;
+                tab.tile(id, Axis::Horizontal);
                 tab.floats_visible = false;
-                tab.zoomed = false;
                 ctx.memory_mut(|memory| memory.request_focus(egui::Id::new("keys")));
                 return Ok(json!(crate::plugin_api::PaneState {
                     id,
@@ -516,12 +635,18 @@ impl App {
                 ensure!(!self.tabs.is_empty(), "no active tab");
                 self.action(action, ctx)?;
             }
+            Operation::FocusPane { pane }
+                if self.widget.is_some_and(|widget| widget.pane == pane) =>
+            {
+                self.focus_widget(pane, ctx)
+            }
             Operation::FocusPane { pane } => {
                 let index = self
                     .tabs
                     .iter()
                     .position(|tab| tab.ids().contains(&pane))
                     .ok_or_else(|| anyhow::anyhow!("unknown pane {pane}"))?;
+                self.blur_widget();
                 self.current = index;
                 let tab = &mut self.tabs[index];
                 tab.active = pane;
@@ -533,6 +658,7 @@ impl App {
                     .iter()
                     .position(|candidate| candidate.id == tab)
                     .ok_or_else(|| anyhow::anyhow!("unknown tab {tab}"))?;
+                self.blur_widget();
             }
             Operation::ReadTerminal { pane } => {
                 use libghostty_vt::fmt::{Formatter, FormatterOptions};
@@ -741,8 +867,8 @@ impl App {
             if suppress_text && matches!(event, egui::Event::Text(_)) {
                 continue;
             }
-            let active = self.tabs[self.current].active;
-            if !self.tabs[self.current].is_visible(active) {
+            let active = self.active_pane();
+            if !self.active_visible() {
                 continue;
             }
             match event {
@@ -772,8 +898,8 @@ impl App {
         if events.is_empty() {
             return Ok(());
         }
-        let active = self.tabs[self.current].active;
-        if !self.tabs[self.current].is_visible(active) {
+        let active = self.active_pane();
+        if !self.active_visible() {
             events.clear();
             return Ok(());
         }
@@ -856,6 +982,8 @@ impl eframe::App for App {
         let mut action = None;
         let mut picked = None;
         let mut plugin_command = None;
+        // Set when a click lands in the tab, taking the keyboard from the widget.
+        let mut focus_tab = false;
         egui::TopBottomPanel::top("tabs").show(ctx, |ui| {
             ui.horizontal_wrapped(|ui| {
                 if cfg!(target_os = "macos") {
@@ -875,6 +1003,7 @@ impl eframe::App for App {
                     };
                     if ui.selectable_label(self.current == index, label).clicked() {
                         self.current = index;
+                        focus_tab = true;
                     }
                 }
                 if ui.button("+").on_hover_text("New tab").clicked() {
@@ -888,6 +1017,9 @@ impl eframe::App for App {
                         ("New floating pane", Action::NewFloating),
                         ("Float / dock", Action::ToggleFloating),
                         ("Show / hide floating panes", Action::ToggleFloats),
+                        ("Show / hide widget", Action::ToggleWidget),
+                        ("Focus / leave widget", Action::FocusWidget),
+                        ("Pin as widget / dock", Action::PinWidget),
                         ("Zoom / restore", Action::ZoomPane),
                         ("Next pane", Action::NextPane),
                         ("Close pane", Action::ClosePane),
@@ -961,6 +1093,7 @@ impl eframe::App for App {
             self.error = Some(error);
         }
         let bg = theme::color(self.theme.background);
+        let widget_focused = self.focused_widget().is_some();
         let tab = &mut self.tabs[self.current];
         let mut tiled = vec![];
         let mut workspace = Rect::NOTHING;
@@ -975,7 +1108,7 @@ impl eframe::App for App {
                 }
                 for (id, rect) in &tiled {
                     let pane = self.panes.get_mut(id).unwrap();
-                    let active = tab.active == *id;
+                    let active = tab.active == *id && !widget_focused;
                     if !tab.zoomed {
                         pane.last_rect = *rect;
                     }
@@ -985,6 +1118,7 @@ impl eframe::App for App {
                     };
                     if show_pane(ui, *id, pane, *rect, &self.config, &self.theme, chrome) {
                         tab.active = *id;
+                        focus_tab = true;
                     }
                 }
             });
@@ -992,7 +1126,7 @@ impl eframe::App for App {
             for (index, id) in tab.floats.clone().into_iter().enumerate() {
                 let pane = self.panes.get_mut(&id).unwrap();
                 let window_id = egui::Id::new(("float", tab.id, id));
-                let active = tab.active == id;
+                let active = tab.active == id && !widget_focused;
                 let window = egui::Window::new(pane_title(id, pane))
                     .id(window_id)
                     .title_bar(false)
@@ -1019,6 +1153,7 @@ impl eframe::App for App {
                     };
                     if show_pane(ui, id, pane, rect, &self.config, &self.theme, chrome) {
                         tab.active = id;
+                        focus_tab = true;
                     }
                 });
                 if let Some(result) = result {
@@ -1026,6 +1161,7 @@ impl eframe::App for App {
                     if result.response.contains_pointer() && ctx.input(|i| i.pointer.any_pressed())
                     {
                         tab.active = id;
+                        focus_tab = true;
                     }
                 }
                 if active {
@@ -1033,8 +1169,36 @@ impl eframe::App for App {
                 }
             }
         }
-        let active = tab.active;
-        let active_visible = tab.is_visible(active);
+        if focus_tab {
+            self.blur_widget();
+        }
+        if let Some(widget) = &mut self.widget
+            && widget.focus != WidgetFocus::Hidden
+        {
+            let id = widget.pane;
+            let pane = self.panes.get_mut(&id).unwrap();
+            let rect = widget_rect(workspace, &self.config.multiplexer);
+            let chrome = Chrome {
+                active: widget.focus == WidgetFocus::Focused,
+                title: self.config.multiplexer.title_bars,
+            };
+            // Floating panes are in the middle layer, so this stays above them
+            // whichever was used last.
+            egui::Area::new(egui::Id::new(("widget", id)))
+                .order(egui::Order::Foreground)
+                .fixed_pos(rect.min)
+                .show(ctx, |ui| {
+                    let (rect, _) = ui.allocate_exact_size(rect.size(), egui::Sense::hover());
+                    ui.painter()
+                        .rect_filled(rect, self.config.multiplexer.corner_radius, bg);
+                    pane.last_rect = rect;
+                    if show_pane(ui, id, pane, rect, &self.config, &self.theme, chrome) {
+                        widget.focus = WidgetFocus::Focused;
+                    }
+                });
+        }
+        let active = self.active_pane();
+        let active_visible = self.active_visible();
         if let Some((index, command)) = plugin_command
             && let Err(e) = self.plugins.invoke(index, &command)
         {
@@ -1223,6 +1387,20 @@ fn float_placement(
         .max(vec2(160.0, 100.0))
         .min(workspace.size());
     (workspace.center() - size / 2.0 + float_offset(index), size)
+}
+
+/// The widget's place: its configured size in its corner, just clear of the edges.
+fn widget_rect(workspace: Rect, config: &config::Multiplexer) -> Rect {
+    use config::Corner;
+    let inner = workspace.shrink(12.0_f32.min(workspace.size().min_elem() / 4.0));
+    let size = vec2(config.widget_width, config.widget_height).min(inner.size());
+    let align = match config.widget_corner {
+        Corner::TopLeft => egui::Align2::LEFT_TOP,
+        Corner::TopRight => egui::Align2::RIGHT_TOP,
+        Corner::BottomLeft => egui::Align2::LEFT_BOTTOM,
+        Corner::BottomRight => egui::Align2::RIGHT_BOTTOM,
+    };
+    align.align_size_within_rect(size, inner)
 }
 
 fn float_offset(index: usize) -> egui::Vec2 {
@@ -1686,6 +1864,7 @@ mod tests {
             config_path: PathBuf::new(),
             panes: BTreeMap::from([(1, pane)]),
             tabs: vec![Tab::new(1, 1)],
+            widget: None,
             current: 0,
             next_id: 2,
             error: None,
@@ -2235,6 +2414,226 @@ mod tests {
         app.action(Action::ToggleFloats, &ctx).unwrap();
         assert_eq!(app.tabs[0].floats, vec![3]);
         assert!(app.tabs[0].floats_visible);
+    }
+
+    fn widget(pane: PaneId, focus: WidgetFocus) -> Option<Widget> {
+        Some(Widget { pane, focus })
+    }
+
+    #[test]
+    fn widget_opens_once_and_keeps_focus_apart_from_tabs() {
+        use WidgetFocus::*;
+        let ctx = egui::Context::default();
+        let mut app = test_app(&ctx);
+        app.action(Action::ToggleWidget, &ctx).unwrap();
+        assert_eq!(app.widget, widget(2, Focused));
+        assert_eq!(app.tabs[0].ids(), [1], "the widget is in no tab");
+        assert_eq!(app.active_pane(), 2);
+        // It stays through new and switched tabs, which take the focus back.
+        app.action(Action::NewTab, &ctx).unwrap();
+        assert_eq!(app.widget, widget(2, Shown));
+        assert_eq!(app.active_pane(), 3);
+        app.action(Action::FocusWidget, &ctx).unwrap();
+        assert_eq!(app.active_pane(), 2);
+        app.action(Action::NextTab, &ctx).unwrap();
+        assert_eq!((app.active_pane(), app.current), (1, 0));
+
+        // Hiding keeps the pane; showing it again does not steal the keyboard.
+        app.action(Action::ToggleWidget, &ctx).unwrap();
+        assert_eq!(app.widget, widget(2, Hidden));
+        app.action(Action::ToggleWidget, &ctx).unwrap();
+        assert_eq!(app.widget, widget(2, Shown));
+        assert_eq!(app.panes.len(), 3);
+
+        // Moving focus, or splitting, returns to the tab rather than the widget.
+        for (action, active) in [
+            (Action::FocusWidget, 1),
+            (Action::FocusLeft, 1),
+            (Action::NextPane, 1),
+            (Action::SplitRight, 4),
+            (Action::NewFloating, 5),
+        ] {
+            app.focus_widget(2, &ctx);
+            app.action(action, &ctx).unwrap();
+            assert_eq!(app.active_pane(), active, "{action:?}");
+            assert_eq!(app.widget, widget(2, Shown), "{action:?}");
+        }
+        assert_eq!(app.tabs[0].ids(), [1, 4, 5]);
+
+        // Closing acts on the widget only while it has focus.
+        app.action(Action::ClosePane, &ctx).unwrap();
+        assert_eq!(app.widget, widget(2, Shown));
+        app.focus_widget(2, &ctx);
+        app.action(Action::ZoomPane, &ctx).unwrap();
+        assert!(!app.tabs[0].zoomed);
+        app.action(Action::ClosePane, &ctx).unwrap();
+        assert_eq!(app.widget, None);
+        assert!(!app.panes.contains_key(&2));
+        assert_eq!(app.tabs[0].ids(), [1, 4]);
+    }
+
+    #[test]
+    fn pinning_moves_panes_between_the_widget_and_the_tab() {
+        use WidgetFocus::*;
+        let ctx = egui::Context::default();
+        let mut app = test_app(&ctx);
+        // The only pane leaves a fresh one behind.
+        app.action(Action::PinWidget, &ctx).unwrap();
+        assert_eq!(app.widget, widget(1, Focused));
+        assert_eq!(app.tabs[0].ids(), [2]);
+        assert_eq!(app.tabs[0].active, 2);
+        // Again docks it.
+        app.action(Action::PinWidget, &ctx).unwrap();
+        assert_eq!(app.widget, None);
+        assert_eq!(app.tabs[0].ids(), [2, 1]);
+        assert_eq!(app.active_pane(), 1);
+
+        // Pinning another pane swaps the previous widget into its place, even
+        // from a tab with nothing else in it.
+        app.action(Action::PinWidget, &ctx).unwrap();
+        assert_eq!(app.active_pane(), 1);
+        app.action(Action::FocusWidget, &ctx).unwrap();
+        app.action(Action::PinWidget, &ctx).unwrap();
+        assert_eq!(app.widget, widget(2, Focused));
+        assert_eq!(app.tabs[0].ids(), [1]);
+        assert_eq!(app.tabs[0].active, 1);
+
+        // Floating panes pin too, and the float command docks the widget.
+        app.action(Action::NewFloating, &ctx).unwrap();
+        app.action(Action::PinWidget, &ctx).unwrap();
+        assert_eq!(app.widget, widget(3, Focused));
+        assert!(app.tabs[0].floats.is_empty());
+        app.action(Action::ToggleFloating, &ctx).unwrap();
+        assert_eq!(app.widget, None);
+        assert!(app.tabs[0].ids().contains(&3));
+
+        // At the pane limit nothing can replace an only pane, so it stays.
+        app.action(Action::NewTab, &ctx).unwrap();
+        app.config.multiplexer.max_panes = app.panes.len();
+        let only = app.active_pane();
+        assert!(app.action(Action::PinWidget, &ctx).is_err());
+        assert_eq!(app.tabs[1].ids(), [only]);
+        assert_eq!(app.widget, None);
+    }
+
+    #[test]
+    fn widget_sits_in_its_corner_and_fits_the_workspace() {
+        use config::Corner::*;
+        let mut config = config::Multiplexer::default();
+        let workspace = Rect::from_min_size(egui::pos2(10.0, 30.0), vec2(1000.0, 800.0));
+        let inner = workspace.shrink(12.0);
+        for (corner, at) in [
+            (TopLeft, egui::Align2::LEFT_TOP),
+            (TopRight, egui::Align2::RIGHT_TOP),
+            (BottomLeft, egui::Align2::LEFT_BOTTOM),
+            (BottomRight, egui::Align2::RIGHT_BOTTOM),
+        ] {
+            config.widget_corner = corner;
+            let rect = widget_rect(workspace, &config);
+            assert_eq!(rect.size(), vec2(400.0, 240.0));
+            assert_eq!(at.pos_in_rect(&rect), at.pos_in_rect(&inner), "{corner:?}");
+            for size in [vec2(200.0, 150.0), vec2(20.0, 4.0), vec2(0.0, 0.0)] {
+                let small = Rect::from_min_size(workspace.min, size);
+                let rect = widget_rect(small, &config);
+                assert!(small.contains_rect(rect) && !rect.is_negative(), "{rect:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn widget_is_drawn_above_every_tab_and_takes_clicks_and_typing() {
+        let ctx = egui::Context::default();
+        let mut app = test_app(&ctx);
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1000.0, 800.0));
+        let frame = |app: &mut App, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            };
+            let mut frame = eframe::Frame::_new_kittest();
+            let _ = ctx.run(input, |ctx| eframe::App::update(app, ctx, &mut frame));
+        };
+        let click = |app: &mut App, pos| {
+            frame(app, vec![egui::Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                let button = egui::PointerButton::Primary;
+                let modifiers = egui::Modifiers::default();
+                frame(
+                    app,
+                    vec![egui::Event::PointerButton {
+                        pos,
+                        button,
+                        pressed,
+                        modifiers,
+                    }],
+                );
+            }
+        };
+        app.action(Action::ToggleWidget, &ctx).unwrap();
+        frame(&mut app, vec![]);
+        frame(&mut app, vec![]);
+        let rect = app.panes[&2].last_rect;
+        assert_eq!(rect.size(), vec2(400.0, 240.0));
+        let top = |pos| ctx.layer_id_at(pos).unwrap().id;
+        let id = egui::Id::new(("widget", 2_u64));
+
+        // A float large enough to reach under the widget, used after it.
+        app.config.multiplexer.floating_width = 0.95;
+        app.config.multiplexer.floating_height = 0.95;
+        for action in [
+            Action::NewFloating,
+            Action::ZoomPane,
+            Action::NewTab,
+            Action::PreviousTab,
+        ] {
+            app.action(action, &ctx).unwrap();
+            for _ in 0..3 {
+                frame(&mut app, vec![]);
+            }
+            assert_eq!(app.panes[&2].last_rect, rect, "{action:?}");
+            assert_eq!(top(rect.center()), id, "{action:?}");
+        }
+
+        let outside = egui::pos2(100.0, 500.0);
+        for _ in 0..2 {
+            let tab_active = app.tabs[app.current].active;
+            click(&mut app, rect.center());
+            assert_eq!(app.active_pane(), 2);
+            assert_eq!(app.tabs[app.current].active, tab_active);
+            click(&mut app, outside);
+            assert_ne!(app.active_pane(), 2);
+        }
+
+        // Typing goes to whichever of the two has focus.
+        click(&mut app, rect.center());
+        frame(&mut app, vec![egui::Event::Paste("widget-typing".into())]);
+        let text = |app: &App, id| {
+            use libghostty_vt::fmt::{Formatter, FormatterOptions};
+            let options = FormatterOptions::new().with_trim(true);
+            let bytes = Formatter::new(&app.panes[&id].terminal, options)
+                .unwrap()
+                .format_alloc(None)
+                .unwrap();
+            String::from_utf8_lossy(&bytes).into_owned()
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        while !text(&app, 2).contains("widget-typing") {
+            assert!(std::time::Instant::now() < deadline, "{}", text(&app, 2));
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            frame(&mut app, vec![]);
+        }
+        for id in app.panes.keys().filter(|id| **id != 2) {
+            assert!(!text(&app, *id).contains("widget-typing"));
+        }
+
+        // Hidden, it neither shows nor takes input.
+        app.action(Action::ToggleWidget, &ctx).unwrap();
+        frame(&mut app, vec![]);
+        frame(&mut app, vec![]);
+        assert_ne!(top(rect.center()), id);
+        click(&mut app, rect.center());
+        assert_ne!(app.active_pane(), 2);
     }
 
     #[test]

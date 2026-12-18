@@ -16,6 +16,7 @@ panels.
 
 - **Ghostty's terminal emulation**: the same VT parser and Kitty graphics protocol support.
 - **Tabs, tiled panes and floating panes**, with zoom and keyboard focus movement.
+- **A widget pane** pinned to a corner on every tab, for a clock, a log or a monitor.
 - **Clickable links**: Cmd+click (Ctrl+click on Linux) opens URLs and OSC 8 hyperlinks.
 - **OSC 52 clipboard**: programs can copy to your clipboard, including over SSH and from tmux.
 - **Themes**: `slerm` plus every theme Helix ships (`slerm --list-themes`), with per-color overrides.
@@ -79,6 +80,8 @@ Default key bindings:
 | --- | --- |
 | `Alt+M` | New pane |
 | `Alt+F` | Toggle floating panes |
+| `Alt+W` | Show / hide the widget pane |
+| `Alt+Shift+W` | Focus / leave the widget pane |
 | `Alt+H` `J` `K` `L` | Focus left, down, up, right |
 | `Alt+A` | New tab |
 | `Alt+Shift+H` / `Alt+Shift+L` | Previous / next tab |
@@ -92,6 +95,11 @@ Default key bindings:
 Directional focus and next/previous pane also reach plugin panels: side panels
 sit beyond the outermost panes, and next/previous visits every panel after the
 panes. While floating panes are shown, navigation stays among them.
+
+The widget is a single pane that stays on top in a corner of every tab. `Alt+W` opens
+one; **Pane > Pin as widget / dock** (the `pin_widget` action, unbound by default) turns
+the active pane into the widget, or puts the focused widget back among the tiles. Set
+its corner and size with `widget_corner`, `widget_width` and `widget_height`.
 
 Plugin commands can be bound too, for example `"Super+G" = "plugin:git/toggle-git"`.
 
