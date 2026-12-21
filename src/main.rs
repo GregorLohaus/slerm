@@ -14,6 +14,8 @@ mod plugin_ui;
 mod plugins;
 mod pty;
 mod render;
+mod replay;
+mod takeover;
 #[cfg(test)]
 mod tests;
 mod theme;

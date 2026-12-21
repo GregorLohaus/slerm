@@ -17,6 +17,9 @@
 # installed. Missing styles use the closest available face in the family;
 # regular-only fonts retain synthetic bold/italic emphasis.
 font_size = 16
+# Lines of history each pane keeps, at most 1000000. Narrow panes may keep more,
+# and ones over 300 columns wide fewer. Applies to new panes. A pane that fills it
+# uses up to about 3 MB per 1000 lines.
 scrollback = 10000
 # Command for opening scrollback; omit to use $EDITOR, or vi if unset.
 # Supports quoted arguments; the scrollback file path is appended automatically.
@@ -107,6 +110,8 @@ widget_height = 240
 "Ctrl+Shift+R" = "reload_config"
 "Ctrl+Shift+C" = "copy"
 "Ctrl+Shift+V" = "paste"
+# "take_tabs" moves every tab of another Slerm window into this one, e.g.
+# "Alt+T" = "take_tabs"
 # Plugin commands bind as "plugin:<id>/<command>", e.g.
 # "Super+G" = "plugin:git/toggle-git"
 

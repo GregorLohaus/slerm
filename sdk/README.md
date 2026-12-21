@@ -94,7 +94,7 @@ incompatible changes; Slerm rejects bundles built for another API version.
 | `getState()` | Read tabs, panes, titles, focus, floating state, zoom, and the widget pane |
 | `execute({ action })` | Execute a built-in pane, tab, clipboard, or settings action |
 | `focusPane({ pane })`, `focusTab({ tab })` | Focus by ID from `getState()` |
-| `readTerminal({ pane })` | Read a plain-text screen and scrollback snapshot, up to 128 KiB |
+| `readTerminal({ pane })` | Read a plain-text snapshot of the scrollback and screen, the last 128 KiB of it |
 | `writeTerminal({ pane, text })` | Send raw PTY input; include `\r` to submit a shell command |
 | `openTerminal({ program, args, cwd })` | Split the active pane and run a program in a new pane |
 | `registerCommand({ command })`, `unregisterCommand({ command })` | Manage entries in the Plugins menu |

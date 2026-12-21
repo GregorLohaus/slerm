@@ -17,6 +17,7 @@ panels.
 - **Ghostty's terminal emulation**: the same VT parser and Kitty graphics protocol support.
 - **Tabs, tiled panes and floating panes**, with zoom and keyboard focus movement.
 - **A widget pane** pinned to a corner on every tab, for a clock, a log or a monitor.
+- **Take tabs from another window**, with their layout, history and running programs.
 - **Clickable links**: Cmd+click (Ctrl+click on Linux) opens URLs and OSC 8 hyperlinks.
 - **OSC 52 clipboard**: programs can copy to your clipboard, including over SSH and from tmux.
 - **Themes**: `slerm` plus every theme Helix ships (`slerm --list-themes`), with per-color overrides.
@@ -100,6 +101,12 @@ The widget is a single pane that stays on top in a corner of every tab. `Alt+W` 
 one; **Pane > Pin as widget / dock** (the `pin_widget` action, unbound by default) turns
 the active pane into the widget, or puts the focused widget back among the tiles. Set
 its corner and size with `widget_corner`, `widget_width` and `widget_height`.
+
+**Pane > Take tabs from another window** (the `take_tabs` action, unbound by default) adds
+every tab of another slerm window after your own and closes that window. Its programs keep
+running, and panes keep their layout, output and scrollback; only inline images are left
+behind. With several other windows open, it asks which one. Both windows need the same
+version of slerm, and `max_panes` has to fit the panes of both.
 
 Plugin commands can be bound too, for example `"Super+G" = "plugin:git/toggle-git"`.
 

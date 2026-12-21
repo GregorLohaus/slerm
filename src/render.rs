@@ -87,6 +87,76 @@ fn powerline_shape(text: &str, rect: Rect, color: Color32) -> Option<egui::Shape
     })
 }
 
+fn push_block_shapes(text: &str, rect: Rect, color: Color32, out: &mut Vec<egui::Shape>) -> bool {
+    let mut chars = text.chars();
+    let Some(code) = chars.next().map(|c| c as u32) else {
+        return false;
+    };
+    if !(0x2580..=0x259f).contains(&code) || chars.next().is_some() {
+        return false;
+    }
+    let x = |eighths: u8| match eighths {
+        0 => rect.left(),
+        4 => rect.center().x,
+        8 => rect.right(),
+        n => rect.left() + rect.width() * (n as f32 / 8.0),
+    };
+    let y = |eighths: u8| match eighths {
+        0 => rect.top(),
+        4 => rect.center().y,
+        8 => rect.bottom(),
+        n => rect.top() + rect.height() * (n as f32 / 8.0),
+    };
+    let mut fill = |x0, y0, x1, y1, color| {
+        out.push(egui::Shape::rect_filled(
+            Rect::from_min_max(pos2(x(x0), y(y0)), pos2(x(x1), y(y1))),
+            0,
+            color,
+        ));
+    };
+    match code {
+        0x2580 => fill(0, 0, 8, 4, color),
+        0x2581..=0x2588 => fill(0, (0x2588 - code) as u8, 8, 8, color),
+        0x2589..=0x258f => fill(0, 0, (0x2590 - code) as u8, 8, color),
+        0x2590 => fill(4, 0, 8, 8, color),
+        0x2591 => fill(0, 0, 8, 8, color.gamma_multiply(0.25)),
+        0x2592 => fill(0, 0, 8, 8, color.gamma_multiply(0.5)),
+        0x2593 => fill(0, 0, 8, 8, color.gamma_multiply(0.75)),
+        0x2594 => fill(0, 0, 8, 1, color),
+        0x2595 => fill(7, 0, 8, 8, color),
+        0x2596 => fill(0, 4, 4, 8, color),
+        0x2597 => fill(4, 4, 8, 8, color),
+        0x2598 => fill(0, 0, 4, 4, color),
+        0x2599 => {
+            fill(0, 0, 4, 8, color);
+            fill(4, 4, 8, 8, color);
+        }
+        0x259a => {
+            fill(0, 0, 4, 4, color);
+            fill(4, 4, 8, 8, color);
+        }
+        0x259b => {
+            fill(0, 0, 8, 4, color);
+            fill(0, 4, 4, 8, color);
+        }
+        0x259c => {
+            fill(0, 0, 8, 4, color);
+            fill(4, 4, 8, 8, color);
+        }
+        0x259d => fill(4, 0, 8, 4, color),
+        0x259e => {
+            fill(4, 0, 8, 4, color);
+            fill(0, 4, 4, 8, color);
+        }
+        0x259f => {
+            fill(4, 0, 8, 4, color);
+            fill(0, 4, 8, 8, color);
+        }
+        _ => unreachable!(),
+    }
+    true
+}
+
 pub struct PngDecoder;
 impl DecodePng for PngDecoder {
     fn decode_png<'a>(
@@ -374,7 +444,8 @@ impl Renderer {
             let mut x = 0;
             while let Some(c) = cells.next() {
                 let pos = pos2(x as f32 * cell.x, y as f32 * cell.y);
-                let cell_rect = Rect::from_min_size(pos, cell);
+                let cell_rect =
+                    Rect::from_min_max(pos, pos2((x + 1) as f32 * cell.x, (y + 1) as f32 * cell.y));
                 let style = c.style()?;
                 let mut fg = color(c.fg_color()?.unwrap_or(colors.foreground));
                 let explicit_bg = c.bg_color()?;
@@ -428,6 +499,7 @@ impl Renderer {
                         // Placeholder cells are reserved by the Kitty protocol, not printable text.
                         if let Some(separator) = powerline_shape(&text, cell_rect, fg) {
                             foregrounds.push(separator);
+                        } else if push_block_shapes(&text, cell_rect, fg, foregrounds) {
                         } else if text != " " && !text.starts_with('\u{10eeee}') {
                             let index = usize::from(style.bold) + 2 * usize::from(style.italic);
                             let icon = terminal_symbol(&text);
@@ -534,9 +606,13 @@ impl Renderer {
         if snapshot.cursor_visible()?
             && let Some(cursor) = snapshot.cursor_viewport()?
         {
-            let mut cursor_rect = Rect::from_min_size(
+            let mut cursor_rect = Rect::from_min_max(
                 rect.min + vec2(cursor.x as f32 * cell.x, cursor.y as f32 * cell.y),
-                cell,
+                rect.min
+                    + vec2(
+                        (cursor.x + 1) as f32 * cell.x,
+                        (cursor.y + 1) as f32 * cell.y,
+                    ),
             );
             let c = color(colors.cursor.unwrap_or(colors.foreground));
             match snapshot.cursor_visual_style()? {
@@ -564,7 +640,7 @@ impl Renderer {
                                     &mut shape,
                                     move |color| {
                                         if *color != Color32::TRANSPARENT {
-                                            *color = ink;
+                                            *color = ink.gamma_multiply(color.a() as f32 / 255.0);
                                         }
                                     },
                                 );
@@ -1072,6 +1148,179 @@ mod tests {
                 start.elapsed().as_secs_f64() * 10.0
             );
         }
+    }
+
+    #[test]
+    fn block_elements_align_to_cell_edges_and_tile_without_seams() {
+        let cell = vec2(9.0, 19.5); // 18x39 physical px at 2x (odd height)
+        for scale in [1.0_f32, 1.5, 2.0] {
+            for origin in [pos2(0.0, 0.0), pos2(8.0, 9.5), pos2(12.37, 17.25)] {
+                let row0 = Rect::from_min_max(origin, origin + cell);
+                let row1 = Rect::from_min_max(
+                    pos2(origin.x, origin.y + cell.y),
+                    pos2(origin.x + cell.x, origin.y + 2.0 * cell.y),
+                );
+                let col1 = Rect::from_min_max(
+                    pos2(origin.x + cell.x, origin.y),
+                    pos2(origin.x + 2.0 * cell.x, origin.y + cell.y),
+                );
+                let round = |v: f32| (v * scale).round();
+
+                let mut shapes = Vec::new();
+                for code in 0x2580..=0x259f {
+                    shapes.clear();
+                    let text = char::from_u32(code).unwrap().to_string();
+                    assert!(
+                        push_block_shapes(&text, row0, Color32::WHITE, &mut shapes),
+                        "missing block U+{code:04X}"
+                    );
+                    assert!(!shapes.is_empty());
+                    for shape in &shapes {
+                        let egui::Shape::Rect(rect_shape) = shape else {
+                            panic!("block U+{code:04X} must be a rect");
+                        };
+                        assert!(
+                            row0.contains_rect(rect_shape.rect),
+                            "U+{code:04X} {:?} outside {:?}",
+                            rect_shape.rect,
+                            row0
+                        );
+                    }
+                    if shapes.len() == 2 {
+                        let (egui::Shape::Rect(a), egui::Shape::Rect(b)) = (&shapes[0], &shapes[1])
+                        else {
+                            unreachable!();
+                        };
+                        let overlap = a.rect.intersect(b.rect);
+                        assert!(
+                            !overlap.is_positive(),
+                            "U+{code:04X} sub-rects overlap: {overlap:?}"
+                        );
+                    }
+                }
+                assert!(!push_block_shapes("M", row0, Color32::WHITE, &mut shapes));
+                assert!(!push_block_shapes("▀x", row0, Color32::WHITE, &mut shapes));
+
+                // Half blocks in the same cell and across adjacent rows/cols must
+                // round to identical physical pixel boundaries with no gap or bleed.
+                let rect_of = |ch: &str, r: Rect| {
+                    let mut out = Vec::new();
+                    assert!(push_block_shapes(ch, r, Color32::WHITE, &mut out));
+                    let egui::Shape::Rect(rs) = &out[0] else {
+                        unreachable!();
+                    };
+                    rs.rect
+                };
+                let top0 = rect_of("▀", row0);
+                let bot0 = rect_of("▄", row0);
+                let top1 = rect_of("▀", row1);
+                let left0 = rect_of("▌", row0);
+                let right0 = rect_of("▐", row0);
+                let left1 = rect_of("▌", col1);
+
+                assert_eq!(round(top0.top()), round(row0.top()));
+                assert_eq!(round(top0.bottom()), round(bot0.top()));
+                assert_eq!(round(bot0.bottom()), round(row0.bottom()));
+                assert_eq!(round(bot0.bottom()), round(top1.top()));
+                assert_eq!(round(left0.left()), round(row0.left()));
+                assert_eq!(round(left0.right()), round(right0.left()));
+                assert_eq!(round(right0.right()), round(row0.right()));
+                assert_eq!(round(right0.right()), round(left1.left()));
+            }
+        }
+
+        let ctx = egui::Context::default();
+        ctx.set_pixels_per_point(2.0);
+        let mut term =
+            crate::pane::terminal(&crate::config::Config::default(), &theme::DEFAULT).unwrap();
+        term.resize(6, 2, 9, 19).unwrap();
+        term.vt_write(
+            "\x1b[?25l\x1b[1;3;38;2;242;146;46;48;2;246;145;46m▀▄\r\n▀█\x1b[0m".as_bytes(),
+        );
+        let rect = Rect::from_min_size(pos2(8.0, 9.5), vec2(200.0, 120.0));
+        let font = FontId::monospace(16.0);
+        let mut renderer = Renderer::new().unwrap();
+        let clipped = frame(&ctx, &mut renderer, &term, rect, &font);
+        assert!(
+            renderer.glyphs.is_empty(),
+            "block elements must not use font glyphs"
+        );
+        assert!(
+            clipped
+                .iter()
+                .all(|c| matches!(c.shape, egui::Shape::Rect(_))),
+            "block element frame should consist solely of aligned rects"
+        );
+
+        // Verify the tessellated mesh itself tiles cleanly at physical pixel
+        // centers with no background bleed at the top edge or gap between rows.
+        let primitives = ctx.tessellate(clipped, 2.0);
+        let sample_px = |px: usize, py: usize| -> [u8; 3] {
+            let p = pos2(px as f32 + 0.5, py as f32 + 0.5);
+            let mut dst = [0.0_f32; 3];
+            for prim in &primitives {
+                let egui::epaint::Primitive::Mesh(mesh) = &prim.primitive else {
+                    continue;
+                };
+                for tri in mesh.indices.chunks_exact(3) {
+                    let vs = [
+                        &mesh.vertices[tri[0] as usize],
+                        &mesh.vertices[tri[1] as usize],
+                        &mesh.vertices[tri[2] as usize],
+                    ];
+                    let a = vs[0].pos * 2.0;
+                    let b = vs[1].pos * 2.0;
+                    let c = vs[2].pos * 2.0;
+                    let area = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+                    if area.abs() < 1e-6 {
+                        continue;
+                    }
+                    let w0 = ((b.x - p.x) * (c.y - p.y) - (b.y - p.y) * (c.x - p.x)) / area;
+                    let w1 = ((c.x - p.x) * (a.y - p.y) - (c.y - p.y) * (a.x - p.x)) / area;
+                    let w2 = 1.0 - w0 - w1;
+                    if w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0 {
+                        let mix = |i: usize| {
+                            w0 * vs[0].color[i] as f32
+                                + w1 * vs[1].color[i] as f32
+                                + w2 * vs[2].color[i] as f32
+                        };
+                        let alpha = (mix(3) / 255.0).clamp(0.0, 1.0);
+                        for (i, channel) in dst.iter_mut().enumerate() {
+                            *channel = mix(i) + *channel * (1.0 - alpha);
+                        }
+                    }
+                }
+            }
+            dst.map(|v| v.round().clamp(0.0, 255.0) as u8)
+        };
+        let fg = [242, 146, 46];
+        let bg = [246, 145, 46];
+        let cell = ctx.fonts_mut(|fonts| {
+            let w = (fonts.glyph_width(&font, 'M') * 2.0).floor().max(1.0) / 2.0;
+            vec2(w, fonts.row_height(&font).max(1.0))
+        });
+        let x0 = (rect.left() * 2.0).round() as usize;
+        let y0 = (rect.top() * 2.0).round() as usize;
+        let y_mid = ((rect.top() + cell.y * 0.5) * 2.0).round() as usize;
+        let y1 = ((rect.top() + cell.y) * 2.0).round() as usize;
+        let y2 = ((rect.top() + cell.y * 2.0) * 2.0).round() as usize;
+        // Row 0, col 0 is ▀ (fg on top, bg on bottom): no bg leak at top pixel,
+        // crisp transition at y_mid, no gap at y1 where row 1 ▀ begins.
+        for py in y0..y_mid {
+            assert_eq!(sample_px(x0 + 4, py), fg, "row 0 ▀ mismatch at y={py}");
+        }
+        for py in y_mid..y1 {
+            assert_eq!(sample_px(x0 + 4, py), bg, "row 0 bg mismatch at y={py}");
+        }
+        assert_eq!(
+            sample_px(x0 + 4, y1),
+            fg,
+            "row 1 ▀ must start cleanly at y1"
+        );
+        // Row 1, col 1 is █: must end cleanly at y2 with no overflow below.
+        let x1 = ((rect.left() + cell.x) * 2.0).round() as usize;
+        assert_eq!(sample_px(x1 + 4, y2 - 1), fg);
+        assert_ne!(sample_px(x1 + 4, y2), fg, "█ must not overflow below row 1");
     }
 
     #[test]

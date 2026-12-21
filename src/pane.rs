@@ -3,6 +3,7 @@ use crate::{
     input, links,
     pty::Pty,
     render::{Grid, Renderer, cell_size},
+    replay::{self, Recording},
     theme::{self, Theme},
 };
 use anyhow::{Context, Result, ensure};
@@ -12,8 +13,10 @@ use libghostty_vt::{
     selection::{FormatOptions, Selection},
     terminal::{self, Mode, Point, PointCoordinate, ScrollViewport},
 };
+use serde::{Deserialize, Serialize};
 use std::{
     cell::RefCell,
+    os::fd::OwnedFd,
     path::{Path, PathBuf},
     rc::Rc,
     sync::mpsc::TryRecvError,
@@ -72,6 +75,11 @@ impl SyncBuffer {
         ready
     }
 
+    /// Puts back the end of what was just released, to be parsed with what follows.
+    fn hold(&mut self, bytes: &[u8]) {
+        self.pending.splice(0..0, bytes.iter().copied());
+    }
+
     /// When the held bytes must be released even without an end marker.
     pub(crate) fn deadline(&self) -> Option<Instant> {
         self.since.map(|since| since + SYNC_TIMEOUT)
@@ -115,9 +123,33 @@ pub struct Pane {
     clipboard: Rc<RefCell<Option<String>>>,
     /// The link under the pointer while the open-link modifier is held.
     hovered_link: Option<links::Link>,
+    /// Ask the program to draw its screen again once the pane is shown.
+    redraw: bool,
 }
 
-struct ScrollbackFile(PathBuf);
+/// A pane on its way to another window.
+pub struct Session {
+    pub details: Details,
+    pub master: OwnedFd,
+    /// Output that was read but not yet parsed, and input not yet written.
+    pub output: Vec<u8>,
+    pub input: Vec<u8>,
+    /// The session that a scrollback editor covers.
+    pub covered: Option<Box<Session>>,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct Details {
+    /// The shell's process, unless it has exited.
+    pid: Option<i32>,
+    focused: bool,
+    pub recording: Recording,
+    /// Set for a scrollback editor: the file it has open.
+    pub scrollback_file: Option<PathBuf>,
+}
+
+/// A temporary file, and whether it is this window's to delete.
+struct ScrollbackFile(PathBuf, bool);
 
 #[derive(Default)]
 struct ScrollAccumulator(f32);
@@ -161,7 +193,7 @@ impl ScrollbackFile {
                 .open(&path)
             {
                 Ok(mut file) => {
-                    let temporary = Self(path);
+                    let temporary = Self(path, true);
                     file.write_all(bytes)?;
                     return Ok(temporary);
                 }
@@ -389,6 +421,40 @@ mod scrollback_tests {
     use std::time::{Duration, Instant};
 
     #[test]
+    fn scrollback_keeps_at_least_the_configured_lines() {
+        for lines in [0, 1, 1000, 10_000] {
+            let config = Config {
+                scrollback: lines,
+                ..Default::default()
+            };
+            for (cols, rows) in [(20, 5), (80, 24), (300, 80)] {
+                for styled in [false, true] {
+                    let mut term = terminal(&config, &theme::DEFAULT).unwrap();
+                    term.resize(cols, rows, 8, 16).unwrap();
+                    let (mut kept, mut pruned) = (0, false);
+                    for n in 0..1_000_000 {
+                        if styled {
+                            let (r, g) = (n % 256, n / 256 % 256);
+                            term.vt_write(format!("\x1b[38;2;{r};{g};9m").as_bytes());
+                        }
+                        term.vt_write(b"line e\xcc\x81\r\n");
+                        let now = term.scrollback_rows().unwrap();
+                        // The fewest are left just after a page was dropped.
+                        if now < kept || (lines == 0 && n > 1000) {
+                            assert!(now >= lines, "{now} of {lines} at {cols} columns");
+                            pruned = true;
+                            break;
+                        }
+                        kept = now;
+                    }
+                    assert!(pruned, "{lines} lines at {cols} columns never ran out");
+                    assert!(lines > 0 || kept == 0);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn editor_receives_history_and_restores_original_session_on_exit() {
         let ctx = egui::Context::default();
         let config = Config {
@@ -471,7 +537,9 @@ mod scrollback_tests {
 
 impl Drop for ScrollbackFile {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+        if self.1 {
+            let _ = std::fs::remove_file(&self.0);
+        }
     }
 }
 
@@ -532,11 +600,22 @@ fn percent_decode(path: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// The scrollback limit Ghostty needs to keep at least `lines`. Despite its name
+/// that limit is in bytes, is fixed when the terminal is created, and drops a page
+/// of rows at a time. A row takes about 9 bytes per cell, so this is enough for
+/// panes up to 300 columns wide, and narrower ones keep more.
+fn scrollback_bytes(lines: usize) -> usize {
+    const ROW: usize = 2750;
+    /// Room for the page being filled and the one dropped to make way for it.
+    const PAGES: usize = 1 << 20;
+    if lines == 0 { 0 } else { lines * ROW + PAGES }
+}
+
 pub fn terminal(config: &Config, theme: &Theme) -> Result<Terminal<'static, 'static>> {
     let mut term = Terminal::new(TerminalOptions {
         cols: 80,
         rows: 24,
-        max_scrollback: config.scrollback,
+        max_scrollback: scrollback_bytes(config.scrollback),
     })?;
     term.resize(80, 24, 8, 16)?;
     apply_config(&mut term, config, theme)?;
@@ -586,11 +665,19 @@ impl Pane {
         ctx: &egui::Context,
         cwd: Option<&Path>,
     ) -> Result<Self> {
-        let mut terminal = terminal(config, theme)?;
+        let terminal = terminal(config, theme)?;
+        let pty = Pty::spawn(config, ctx, cwd)?;
+        Self::assemble(terminal, pty, (80, 24, 8, 16))
+    }
+
+    fn assemble(
+        mut terminal: Terminal<'static, 'static>,
+        pty: Pty,
+        size: (u16, u16, u32, u32),
+    ) -> Result<Self> {
         let renderer = Renderer::new()?;
         let mouse_encoder = mouse::Encoder::new()?;
         let mouse_event = mouse::Event::new()?;
-        let pty = Pty::spawn(config, ctx, cwd)?;
         let input = pty.input.clone();
         let callback_error = Rc::new(RefCell::new(None));
         let errors = callback_error.clone();
@@ -600,13 +687,13 @@ impl Pane {
             }
         })?;
         let report_size = Rc::new(RefCell::new(terminal::SizeReportSize {
-            rows: 24,
-            columns: 80,
-            cell_width: 8,
-            cell_height: 16,
+            rows: size.1,
+            columns: size.0,
+            cell_width: size.2,
+            cell_height: size.3,
         }));
-        let size = report_size.clone();
-        terminal.on_size(move |_| Some(*size.borrow()))?;
+        let reported = report_size.clone();
+        terminal.on_size(move |_| Some(*reported.borrow()))?;
         let clipboard = Rc::new(RefCell::new(None));
         let request = clipboard.clone();
         terminal.on_clipboard_write(move |_, write| {
@@ -624,7 +711,7 @@ impl Pane {
             dead: false,
             error: None,
             last_rect: Rect::NOTHING,
-            size: (80, 24, 8, 16),
+            size,
             report_size,
             callback_error,
             mouse_encoder,
@@ -637,7 +724,107 @@ impl Pane {
             sync: SyncBuffer::default(),
             clipboard,
             hovered_link: None,
+            redraw: false,
         })
+    }
+
+    /// Ask the pane to pause. `suspend` waits for that, so ask every pane first.
+    pub fn stop(&mut self) {
+        self.pty.stop();
+        if let Some((session, _)) = &mut self.saved_session {
+            session.stop();
+        }
+    }
+
+    /// Pause the pane and copy it for another window. Follow up with `release` if
+    /// that window has it, or `resume` if not.
+    pub fn suspend(&mut self) -> Result<Session> {
+        self.settle();
+        let input = self.pty.rest_of_input();
+        self.dead |= self.pty.exited.try_recv().is_ok();
+        let covered = match &mut self.saved_session {
+            Some((session, _)) => Some(Box::new(session.suspend()?)),
+            None => None,
+        };
+        Ok(Session {
+            details: Details {
+                pid: self.pty.pid().filter(|_| !self.dead),
+                focused: self.focused,
+                recording: replay::record(&mut self.terminal, self.size)?,
+                scrollback_file: self.saved_session.as_ref().map(|(_, file)| file.0.clone()),
+            },
+            master: self.pty.master()?,
+            output: self.sync.pending.clone(),
+            input,
+            covered,
+        })
+    }
+
+    /// Stop reading and parse what was read, up to where it can be cut.
+    fn settle(&mut self) {
+        let rest = self.pty.rest_of_output();
+        let ready = self.sync.push(&rest, Instant::now());
+        let (ready, held) = ready.split_at(replay::unfinished(&ready));
+        self.terminal.vt_write(ready);
+        self.sync.hold(held);
+    }
+
+    /// Run a pane from `suspend` or `restore` as this window's own.
+    pub fn resume(&mut self) -> Result<()> {
+        self.settle();
+        self.pty.rest_of_input();
+        self.pty.resume()?;
+        // Recording used up the record of what needs drawing.
+        self.renderer = Renderer::new()?;
+        if let Some((session, file)) = &mut self.saved_session {
+            file.1 = true;
+            session.resume()?;
+        }
+        Ok(())
+    }
+
+    /// Forget the pane without ending its process, which another window has.
+    pub fn release(mut self) {
+        self.disown();
+    }
+
+    fn disown(&mut self) {
+        self.pty.release();
+        if let Some((session, file)) = &mut self.saved_session {
+            session.disown();
+            file.1 = false;
+        }
+    }
+
+    /// Rebuild a pane from another window. Until `resume` it only looks: dropping
+    /// it, say because another pane failed, leaves that window's process alone.
+    pub fn restore(
+        session: Session,
+        config: &Config,
+        theme: &Theme,
+        ctx: &egui::Context,
+    ) -> Result<Self> {
+        let Details {
+            pid,
+            focused,
+            recording,
+            scrollback_file,
+        } = session.details;
+        let mut terminal = terminal(config, theme)?;
+        replay::replay(&mut terminal, &recording)?;
+        let pty = Pty::adopt(session.master, pid, session.input, ctx);
+        let mut pane = Self::assemble(terminal, pty, recording.size)?;
+        pane.focused = focused;
+        pane.dead = pid.is_none();
+        pane.sync.pending = session.output;
+        // Such programs redraw on request, which brings back what a recording
+        // leaves out. A shell would print its prompt again instead.
+        pane.redraw = pane.terminal.active_screen()? == libghostty_vt::screen::Screen::Alternate;
+        if let Some((covered, file)) = session.covered.zip(scrollback_file) {
+            let covered = Self::restore(*covered, config, theme, ctx)?;
+            pane.saved_session = Some((Box::new(covered), ScrollbackFile(file, false)));
+        }
+        Ok(pane)
     }
 
     pub fn drain(&mut self, ctx: &egui::Context) {
@@ -828,6 +1015,11 @@ impl Pane {
             cw as u32,
             ch as u32,
         );
+        if std::mem::take(&mut self.redraw) {
+            // Programs hear about the size only when it changes.
+            self.pty.resize(size.0, size.1 + 1, size.2, size.3)?;
+            self.pty.resize(size.0, size.1, size.2, size.3)?;
+        }
         if size != self.size {
             self.pty.resize(size.0, size.1, size.2, size.3)?;
             self.terminal.resize(size.0, size.1, size.2, size.3)?;

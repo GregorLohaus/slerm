@@ -20,6 +20,7 @@ pub struct Config {
     pub font_italic_path: Option<PathBuf>,
     pub font_bold_italic_path: Option<PathBuf>,
     pub font_fallbacks: Vec<String>,
+    /// Lines of history to keep per pane, at least.
     pub scrollback: usize,
     pub scrollback_editor: Option<String>,
     pub window_width: f32,
@@ -136,6 +137,7 @@ pub enum Action {
     ToggleWidget,
     FocusWidget,
     PinWidget,
+    TakeTabs,
     NextPane,
     PreviousPane,
     FocusLeft,
@@ -312,7 +314,7 @@ impl Config {
         );
         ensure!(
             config.scrollback <= 1_000_000,
-            "scrollback must be <= 1000000"
+            "scrollback must be <= 1000000 lines"
         );
         ensure!(
             (1..=1024).contains(&config.kitty.image_storage_mb),

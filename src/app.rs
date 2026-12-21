@@ -5,12 +5,14 @@ use crate::{
     pane::{self, Pane},
     plugin_api::{Event, Operation, PaneState, PanelPlacement, State, TabState, WidgetState},
     plugins::{self, Host},
+    takeover::{self, Peer, Server},
     theme::{self, Theme},
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use egui::{CornerRadius, Rect, Stroke, vec2};
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
+    os::unix::net::UnixStream,
     path::PathBuf,
 };
 
@@ -42,6 +44,10 @@ pub struct App {
     error: Option<String>,
     suppressed: HashSet<egui::Key>,
     plugins: Host,
+    /// Lets other windows take this one's tabs.
+    server: Option<Server>,
+    /// The windows to choose from when there are several to take tabs from.
+    picker: Option<Vec<Peer>>,
 }
 
 /// Width kept free at the left of the tab bar for the macOS traffic lights,
@@ -93,7 +99,11 @@ impl App {
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(std::path::Path::new("."));
-        let (plugins, errors) = Host::start(&config.plugins, config_dir, &config.env, &cc.egui_ctx);
+        let (plugins, mut errors) =
+            Host::start(&config.plugins, config_dir, &config.env, &cc.egui_ctx);
+        let server = Server::start(&takeover::dir(), &cc.egui_ctx)
+            .inspect_err(|e| errors.push(format!("Other windows cannot take these tabs: {e:#}")))
+            .ok();
         Ok(Self {
             config,
             theme,
@@ -106,6 +116,8 @@ impl App {
             error: (!errors.is_empty()).then(|| errors.join("\n")),
             suppressed: HashSet::new(),
             plugins,
+            server,
+            picker: None,
         })
     }
 
@@ -125,6 +137,14 @@ impl App {
         self.next_id += 1;
         self.panes.insert(id, pane);
         Ok(id)
+    }
+
+    fn tab_label(&self, index: usize) -> String {
+        let pane = &self.panes[&self.tabs[index].active];
+        let title = pane.terminal.title().unwrap_or("");
+        let title: String = title.chars().take(28).collect();
+        let title = if title.is_empty() { "shell" } else { &title };
+        format!("{}: {title}", index + 1)
     }
 
     fn focused_widget(&self) -> Option<PaneId> {
@@ -168,6 +188,178 @@ impl App {
     fn dock_widget(&mut self) {
         if let Some(widget) = self.widget.take() {
             self.tabs[self.current].tile(widget.pane, Axis::Horizontal);
+        }
+    }
+
+    /// Give every tab to another window, and close this one.
+    fn hand_over(&mut self, mut stream: UnixStream, ctx: &egui::Context) -> Result<()> {
+        for pane in self.panes.values_mut() {
+            pane.stop();
+        }
+        if let Err(error) = self.send_tabs(&mut stream, ctx) {
+            for pane in self.panes.values_mut() {
+                if let Err(e) = pane.resume() {
+                    pane.error = Some(e.to_string());
+                }
+            }
+            return Err(error);
+        }
+        for pane in std::mem::take(&mut self.panes).into_values() {
+            pane.release();
+        }
+        self.tabs.clear();
+        self.widget = None;
+        self.server = None;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        Ok(())
+    }
+
+    fn send_tabs(&mut self, stream: &mut UnixStream, ctx: &egui::Context) -> Result<()> {
+        let mut placed = vec![];
+        for tab in &self.tabs {
+            for id in &tab.floats {
+                let key = float_id(tab.id, *id).with("placement");
+                let rect = self.panes[id].last_rect;
+                let manual = ctx
+                    .data(|data| data.get_temp::<FloatPlacement>(key))
+                    .is_some_and(|placement| placement.manual);
+                if manual && rect.is_positive() && rect.is_finite() {
+                    let (min, size) = (rect.min, rect.size());
+                    placed.push((*id, [min.x, min.y, size.x, size.y]));
+                }
+            }
+        }
+        // Tabs are only lent for this, so that nothing is lost if it fails.
+        let window = takeover::Window {
+            tabs: std::mem::take(&mut self.tabs),
+            current: self.current,
+            widget: self
+                .widget
+                .map(|widget| (widget.pane, widget.focus != WidgetFocus::Hidden)),
+            placed,
+            panes: self.panes.keys().copied().collect(),
+        };
+        let offered = takeover::offer(stream, &window);
+        self.tabs = window.tabs;
+        offered?;
+        for pane in self.panes.values_mut() {
+            takeover::send_session(stream, &pane.suspend()?)?;
+        }
+        takeover::finish(stream)
+    }
+
+    /// Add every tab of another window after this one's, which closes that window.
+    fn take_tabs(&mut self, peer: &Peer, ctx: &egui::Context) -> Result<()> {
+        let (mut stream, window) = takeover::request(peer)?;
+        let count = self.panes.len() + window.panes.len();
+        ensure!(
+            count <= self.config.multiplexer.max_panes,
+            "Taking those tabs needs max_panes to be at least {count}"
+        );
+        // Until it is accepted, failing anywhere leaves everything where it was.
+        let mut ids = HashMap::new();
+        let mut panes = vec![];
+        let mut next_id = self.next_id;
+        let mut new_id = || {
+            next_id += 1;
+            next_id - 1
+        };
+        for old in window.panes {
+            let session = takeover::receive_session(&mut stream)?;
+            let id = new_id();
+            ids.insert(old, id);
+            panes.push((id, Pane::restore(session, &self.config, &self.theme, ctx)?));
+        }
+        let renamed = |id: PaneId| ids.get(&id).copied();
+        let mut tabs = window
+            .tabs
+            .into_iter()
+            .map(|tab| tab.rename(new_id(), &renamed))
+            .collect::<Option<Vec<_>>>()
+            .context("The other window sent tabs without their panes")?;
+        ensure!(!tabs.is_empty(), "The other window has no tabs");
+        let current = self.tabs.len() + window.current.min(tabs.len() - 1);
+        let widget = match window.widget {
+            Some((id, shown)) => Some((renamed(id).context("The widget is missing")?, shown)),
+            None => None,
+        };
+        if let Some((id, _)) = widget
+            && self.widget.is_some()
+        {
+            // There is room for one widget, so theirs becomes a tab.
+            tabs.push(Tab::new(new_id(), id));
+        }
+        takeover::accept(&mut stream)?;
+
+        self.next_id = next_id;
+        for (id, mut pane) in panes {
+            if let Err(e) = pane.resume() {
+                pane.error = Some(e.to_string());
+            }
+            self.panes.insert(id, pane);
+        }
+        self.blur_widget();
+        if let Some((pane, shown)) = widget
+            && self.widget.is_none()
+        {
+            let focus = if shown {
+                WidgetFocus::Shown
+            } else {
+                WidgetFocus::Hidden
+            };
+            self.widget = Some(Widget { pane, focus });
+        }
+        for tab in &tabs {
+            for (old, [x, y, width, height]) in &window.placed {
+                if let Some(id) = ids.get(old).filter(|id| tab.floats.contains(id)) {
+                    let placement = FloatPlacement {
+                        manual: true,
+                        taken: Some(Rect::from_min_size(
+                            egui::pos2(*x, *y),
+                            vec2(*width, *height),
+                        )),
+                        ..Default::default()
+                    };
+                    let key = float_id(tab.id, *id).with("placement");
+                    ctx.data_mut(|data| data.insert_temp(key, placement));
+                }
+            }
+        }
+        self.tabs.extend(tabs);
+        self.current = current;
+        ctx.memory_mut(|memory| memory.request_focus(egui::Id::new("keys")));
+        ctx.request_repaint();
+        Ok(())
+    }
+
+    /// Choose which window to take tabs from. Keeps the keyboard from the panes.
+    fn show_picker(&mut self, ctx: &egui::Context) {
+        let Some(peers) = &self.picker else {
+            return;
+        };
+        let mut picked = None;
+        let shown = egui::Modal::new(egui::Id::new("take tabs")).show(ctx, |ui| {
+            ui.label("Take every tab from which window? It closes; its programs keep running.");
+            for (index, peer) in peers.iter().enumerate() {
+                let label = format!("{}   {}", index + 1, peer.tabs.join("   "));
+                let button = egui::Button::new(label).truncate();
+                let key = egui::Key::from_name(&(index + 1).to_string());
+                if ui.add(button).clicked()
+                    || key.is_some_and(|key| ui.input(|i| i.key_pressed(key)))
+                {
+                    picked = Some(index);
+                }
+            }
+            ui.button("Cancel").clicked()
+        });
+        let cancelled = shown.inner || shown.should_close();
+        if let Some(index) = picked {
+            let peer = self.picker.take().unwrap().swap_remove(index);
+            if let Err(e) = self.take_tabs(&peer, ctx) {
+                self.error = Some(format!("{e:#}"));
+            }
+        } else if cancelled {
+            self.picker = None;
         }
     }
 
@@ -407,6 +599,14 @@ impl App {
                         None => self.spawn(ctx)?,
                     };
                     self.focus_widget(id, ctx);
+                }
+            }
+            Action::TakeTabs => {
+                let mut peers = takeover::others(&takeover::dir())?;
+                match peers.len() {
+                    0 => anyhow::bail!("There is no other window to take tabs from"),
+                    1 => self.take_tabs(&peers.remove(0), ctx)?,
+                    _ => self.picker = Some(peers),
                 }
             }
             Action::PinWidget => {
@@ -671,11 +871,10 @@ impl App {
                     FormatterOptions::new().with_trim(true).with_unwrap(true),
                 )?
                 .format_alloc(None)?;
-                ensure!(
-                    bytes.len() <= 128 * 1024,
-                    "terminal snapshot exceeds 128 KiB"
-                );
-                return Ok(json!(String::from_utf8_lossy(&bytes)));
+                return Ok(json!(last_lines(
+                    &String::from_utf8_lossy(&bytes),
+                    128 * 1024
+                )));
             }
             Operation::WriteTerminal { pane, text } => {
                 self.panes
@@ -960,6 +1159,19 @@ impl eframe::App for App {
         if self.tabs.is_empty() {
             return;
         }
+        if let Some(server) = &self.server {
+            server.describe(
+                (0..self.tabs.len())
+                    .map(|index| self.tab_label(index))
+                    .collect(),
+            );
+            if let Some(stream) = server.poll() {
+                match self.hand_over(stream, ctx) {
+                    Ok(()) => return,
+                    Err(e) => self.error = Some(format!("{e:#}")),
+                }
+            }
+        }
         // Native plugin text fields must receive typing without forwarding it to the PTY.
         let editing_ui = ctx.memory(|m| m.focused().is_some_and(|id| id != egui::Id::new("keys")));
         // Bindings still work while a plugin list has focus, but not while typing.
@@ -968,10 +1180,13 @@ impl eframe::App for App {
             .runtimes
             .iter()
             .any(|plugin| plugin.panels.values().any(|panel| panel.editing.is_some()));
-        if !editing_ui {
+        let picking = self.picker.is_some();
+        self.show_picker(ctx);
+        if !editing_ui && !picking {
             grab_keys(ctx);
         }
         if (!editing_ui || !typing)
+            && !picking
             && let Err(e) = self.keyboard(ctx, !editing_ui)
         {
             self.error = Some(e.to_string());
@@ -990,17 +1205,8 @@ impl eframe::App for App {
                     ui.add_space(TITLEBAR_INSET);
                     ui.set_min_height(TITLEBAR_HEIGHT);
                 }
-                for (index, tab) in self.tabs.iter().enumerate() {
-                    let title = self.panes[&tab.active].terminal.title().unwrap_or("");
-                    let label = if title.is_empty() {
-                        format!("{}: shell", index + 1)
-                    } else {
-                        format!(
-                            "{}: {}",
-                            index + 1,
-                            title.chars().take(28).collect::<String>()
-                        )
-                    };
+                for index in 0..self.tabs.len() {
+                    let label = self.tab_label(index);
                     if ui.selectable_label(self.current == index, label).clicked() {
                         self.current = index;
                         focus_tab = true;
@@ -1024,6 +1230,7 @@ impl eframe::App for App {
                         ("Next pane", Action::NextPane),
                         ("Close pane", Action::ClosePane),
                         ("Open scrollback in editor", Action::OpenScrollback),
+                        ("Take tabs from another window", Action::TakeTabs),
                     ] {
                         if ui.button(label).clicked() {
                             action = Some(a);
@@ -1125,7 +1332,7 @@ impl eframe::App for App {
         if tab.floats_visible && !tab.zoomed {
             for (index, id) in tab.floats.clone().into_iter().enumerate() {
                 let pane = self.panes.get_mut(&id).unwrap();
-                let window_id = egui::Id::new(("float", tab.id, id));
+                let window_id = float_id(tab.id, id);
                 let active = tab.active == id && !widget_focused;
                 let window = egui::Window::new(pane_title(id, pane))
                     .id(window_id)
@@ -1223,6 +1430,22 @@ impl eframe::App for App {
             self.error = Some(e.to_string());
         }
     }
+}
+
+/// The end of `text`, up to `limit` bytes, starting with a whole line if it can.
+fn last_lines(text: &str, limit: usize) -> &str {
+    let Some(mut start) = text.len().checked_sub(limit) else {
+        return text;
+    };
+    // Looking from one byte back also finds a line that starts exactly there.
+    if let Some(newline) = text.as_bytes()[start.saturating_sub(1)..]
+        .iter()
+        .position(|byte| *byte == b'\n')
+        && start > 0
+    {
+        start += newline;
+    }
+    &text[text.ceil_char_boundary(start)..]
 }
 
 /// Something that keyboard focus can move to.
@@ -1409,10 +1632,16 @@ fn float_offset(index: usize) -> egui::Vec2 {
     vec2(step + stack, step)
 }
 
+fn float_id(tab: u64, pane: PaneId) -> egui::Id {
+    egui::Id::new(("float", tab, pane))
+}
+
 #[derive(Clone, Copy, Default)]
 struct FloatPlacement {
     configured_size: Option<egui::Vec2>,
     manual: bool,
+    /// Where the user had placed it in the window it was taken from.
+    taken: Option<Rect>,
 }
 
 /// Opt out of automatic placement independently of the input that moved the pane.
@@ -1455,16 +1684,17 @@ fn position_float<'a>(
     config: &config::Multiplexer,
 ) -> egui::Window<'a> {
     let (pos, size) = float_placement(workspace, index, config);
-    let mut window = window
-        .default_pos(pos)
-        .default_size(size)
-        .min_size(vec2(160.0, 100.0).min(workspace.size()));
-    let (manual, size_changed) = ctx.data_mut(|data| {
+    let (manual, size_changed, taken) = ctx.data_mut(|data| {
         let placement = data.get_temp_mut_or_default::<FloatPlacement>(window_id.with("placement"));
         let size_changed = placement.configured_size != Some(size);
         placement.configured_size = Some(size);
-        (placement.manual, size_changed)
+        (placement.manual, size_changed, placement.taken)
     });
+    let initial = taken.unwrap_or(Rect::from_min_size(pos, size));
+    let mut window = window
+        .default_pos(initial.min)
+        .default_size(initial.size())
+        .min_size(vec2(160.0, 100.0).min(workspace.size()));
     if !manual {
         window = window.current_pos(pos);
         if size_changed {
@@ -1870,6 +2100,8 @@ mod tests {
             error: None,
             suppressed: HashSet::new(),
             plugins: Host::default(),
+            server: None,
+            picker: None,
         }
     }
 
@@ -2634,6 +2866,256 @@ mod tests {
         assert_ne!(top(rect.center()), id);
         click(&mut app, rect.center());
         assert_ne!(app.active_pane(), 2);
+    }
+
+    fn text(pane: &Pane) -> String {
+        use libghostty_vt::fmt::{Formatter, FormatterOptions};
+        let options = FormatterOptions::new().with_trim(true).with_unwrap(true);
+        let bytes = Formatter::new(&pane.terminal, options)
+            .unwrap()
+            .format_alloc(None)
+            .unwrap();
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    fn wait_for(app: &mut App, ctx: &egui::Context, id: PaneId, expected: &str) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !text(&app.panes[&id]).contains(expected) {
+            for pane in app.panes.values_mut() {
+                pane.drain(ctx);
+                assert_eq!(pane.error, None);
+            }
+            let shown = text(&app.panes[&id]);
+            assert!(
+                std::time::Instant::now() < deadline,
+                "pane {id} never showed {expected:?}: {shown}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
+    fn type_into(app: &mut App, id: PaneId, line: &str) {
+        let pane = app.panes.get_mut(&id).unwrap();
+        pane.send(format!("{line}\r").into_bytes()).unwrap();
+    }
+
+    fn alive(pid: i32) -> bool {
+        // SAFETY: getsid only reads process state.
+        unsafe { libc::getsid(pid) == pid }
+    }
+
+    /// Runs a window on its own thread, as windows are separate processes. Returns
+    /// how to reach it, and what `hand_over` came to along with `after`'s result.
+    fn other_window<T: Send + 'static, U: Send + 'static>(
+        name: &str,
+        prepare: impl FnOnce(&mut App, &egui::Context) -> T + Send + 'static,
+        after: impl FnOnce(&mut App, &egui::Context, Result<()>) -> U + Send + 'static,
+    ) -> (Peer, T, std::thread::JoinHandle<U>) {
+        let dir = std::env::temp_dir().join(format!("slerm-{name}-{}", std::process::id()));
+        let (ready, prepared) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            let ctx = egui::Context::default();
+            let mut app = test_app(&ctx);
+            let result = prepare(&mut app, &ctx);
+            let server = Server::start(&dir, &ctx).unwrap();
+            ready.send((server.peer(), result)).unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            app.server = Some(server);
+            let stream = loop {
+                if let Some(stream) = app.server.as_ref().unwrap().poll() {
+                    break stream;
+                }
+                assert!(std::time::Instant::now() < deadline, "nobody asked");
+                for pane in app.panes.values_mut() {
+                    pane.drain(&ctx);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            };
+            let outcome = app.hand_over(stream, &ctx);
+            let result = after(&mut app, &ctx, outcome);
+            drop(app);
+            std::fs::remove_dir(&dir).unwrap();
+            result
+        });
+        let (peer, result) = prepared.recv().unwrap();
+        (peer, result, thread)
+    }
+
+    #[test]
+    fn taking_tabs_keeps_programs_layout_and_output() {
+        let (peer, pids, source) = other_window(
+            "take",
+            |app, ctx| {
+                // Tab one: a shell beside a program that never stops printing, and
+                // a floating pane the user has placed. Tab two: an editor over
+                // scrollback. Then a widget.
+                app.config.scrollback = 25_000;
+                app.config.scrollback_editor =
+                    Some("/bin/sh -c 'printf EDITOR_READY; read answer' editor".into());
+                type_into(app, 1, "kept=value; echo first-$kept");
+                wait_for(app, ctx, 1, "first-value");
+                app.action(Action::SplitDown, ctx).unwrap();
+                let count =
+                    "i=0; while [ $i -lt 20000 ]; do echo n$i; i=$((i+1)); done; echo finished";
+                type_into(app, 2, count);
+                wait_for(app, ctx, 2, "n100");
+                app.action(Action::NewFloating, ctx).unwrap();
+                mark_float_manual(ctx, float_id(1, 3));
+                app.panes.get_mut(&3).unwrap().last_rect =
+                    Rect::from_min_size(egui::pos2(40.0, 50.0), vec2(300.0, 200.0));
+                app.action(Action::ToggleWidget, ctx).unwrap();
+                app.action(Action::NewTab, ctx).unwrap();
+                type_into(app, 5, "under=neath; echo tab-two");
+                wait_for(app, ctx, 5, "tab-two");
+                app.action(Action::OpenScrollback, ctx).unwrap();
+                wait_for(app, ctx, 5, "EDITOR_READY");
+                app.panes
+                    .iter()
+                    .map(|(id, pane)| (*id, pane.pty.pid().unwrap()))
+                    .collect::<Vec<_>>()
+            },
+            |app, _, outcome| {
+                outcome.unwrap();
+                assert!(app.tabs.is_empty() && app.panes.is_empty());
+            },
+        );
+        let ctx = egui::Context::default();
+        let mut app = test_app(&ctx);
+        app.config.scrollback = 25_000;
+        app.action(Action::NewTab, &ctx).unwrap();
+        app.take_tabs(&peer, &ctx).unwrap();
+        source.join().unwrap();
+
+        // Their tabs follow ours, and theirs that was current still is.
+        let tabs: Vec<_> = app.tabs.iter().map(Tab::ids).collect();
+        assert_eq!(tabs, [vec![1], vec![2], vec![3, 4, 5], vec![7]]);
+        assert_eq!((app.current, app.active_pane()), (3, 7));
+        assert_eq!(app.tabs[2].floats, [5]);
+        assert!(matches!(
+            app.tabs[2].root,
+            Some(Layout::Split {
+                axis: Axis::Vertical,
+                ..
+            })
+        ));
+        assert_eq!(app.widget, widget(6, WidgetFocus::Shown));
+        let placement = ctx
+            .data(|data| {
+                data.get_temp::<FloatPlacement>(float_id(app.tabs[2].id, 5).with("placement"))
+            })
+            .unwrap();
+        assert!(placement.manual);
+        assert_eq!(
+            placement.taken.unwrap(),
+            Rect::from_min_size(egui::pos2(40.0, 50.0), vec2(300.0, 200.0))
+        );
+        let mut unique = HashSet::new();
+        assert!(app.tabs.iter().all(|tab| unique.insert(tab.id)));
+
+        // The same processes, with their output so far.
+        for ((_, pid), id) in pids.iter().zip(3..) {
+            assert_eq!(app.panes[&id].pty.pid(), Some(*pid));
+            assert!(alive(*pid));
+        }
+        assert!(text(&app.panes[&3]).contains("first-value"));
+        type_into(&mut app, 3, "echo again-$kept");
+        wait_for(&mut app, &ctx, 3, "again-value");
+        // Nothing printed around the move is lost, repeated or garbled.
+        wait_for(&mut app, &ctx, 4, "\nfinished");
+        let shown = text(&app.panes[&4]);
+        let numbers: Vec<_> = shown
+            .lines()
+            .filter_map(|line| line.strip_prefix('n')?.parse::<u32>().ok())
+            .collect();
+        assert!(numbers.iter().copied().eq(0..20000), "{}", numbers.len());
+        // Leaving the editor returns to the shell it covered.
+        type_into(&mut app, 7, "done");
+        wait_for(&mut app, &ctx, 7, "tab-two");
+        type_into(&mut app, 7, "echo be$under");
+        wait_for(&mut app, &ctx, 7, "beneath");
+
+        // They are now this window's to end, and to see end.
+        app.close(3, &ctx);
+        assert!(!alive(pids[0].1));
+        type_into(&mut app, 4, "exit");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !app.panes[&4].dead {
+            assert!(std::time::Instant::now() < deadline, "exit went unnoticed");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            app.panes.get_mut(&4).unwrap().drain(&ctx);
+        }
+    }
+
+    #[test]
+    fn a_failed_takeover_leaves_both_windows_as_they_were() {
+        for failure in ["limit", "disconnect"] {
+            let (peer, pid, source) = other_window(
+                failure,
+                |app, ctx| {
+                    app.action(Action::NewTab, ctx).unwrap();
+                    type_into(app, 1, "kept=value; echo before-$kept");
+                    wait_for(app, ctx, 1, "before-value");
+                    app.panes[&1].pty.pid().unwrap()
+                },
+                |app, ctx, outcome| {
+                    assert!(outcome.is_err());
+                    assert_eq!(app.tabs.len(), 2);
+                    assert!(text(&app.panes[&1]).contains("before-value"));
+                    type_into(app, 1, "echo after-$kept");
+                    wait_for(app, ctx, 1, "after-value");
+                },
+            );
+            let ctx = egui::Context::default();
+            let mut app = test_app(&ctx);
+            if failure == "limit" {
+                app.config.multiplexer.max_panes = 2;
+                let error = app.take_tabs(&peer, &ctx).unwrap_err().to_string();
+                assert!(error.contains("at least 3"), "{error}");
+            } else {
+                // Give up with one pane rebuilt, which must not end its shell.
+                let (mut stream, _) = takeover::request(&peer).unwrap();
+                let session = takeover::receive_session(&mut stream).unwrap();
+                drop(Pane::restore(session, &app.config, &app.theme, &ctx).unwrap());
+                assert!(alive(pid));
+            }
+            assert_eq!((app.tabs.len(), app.panes.len()), (1, 1));
+            source.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn taking_tabs_with_a_widget_already_open_keeps_both() {
+        let (peer, (), source) = other_window(
+            "widgets",
+            |app, ctx| app.action(Action::ToggleWidget, ctx).unwrap(),
+            |_, _, outcome| outcome.unwrap(),
+        );
+        let ctx = egui::Context::default();
+        let mut app = test_app(&ctx);
+        app.action(Action::ToggleWidget, &ctx).unwrap();
+        app.take_tabs(&peer, &ctx).unwrap();
+        source.join().unwrap();
+        assert_eq!(app.widget, widget(2, WidgetFocus::Shown));
+        let tabs: Vec<_> = app.tabs.iter().map(Tab::ids).collect();
+        assert_eq!(tabs, [[1], [3], [4]]);
+        assert_eq!(app.active_pane(), 3);
+    }
+
+    #[test]
+    fn long_terminal_snapshots_keep_their_last_whole_lines() {
+        for (text, limit, expected) in [
+            ("one\ntwo\nsix", 20, "one\ntwo\nsix"),
+            ("one\ntwo\nsix", 11, "one\ntwo\nsix"),
+            ("one\ntwo\nsix", 10, "two\nsix"),
+            ("one\ntwo\nsix", 7, "two\nsix"),
+            ("one\ntwo\nsix", 6, "six"),
+            ("one\ntwo\nsix", 2, "ix"),
+            ("a界", 3, "界"),
+            ("a界", 2, ""),
+            ("", 2, ""),
+        ] {
+            assert_eq!(last_lines(text, limit), expected, "{text:?} {limit}");
+        }
     }
 
     #[test]

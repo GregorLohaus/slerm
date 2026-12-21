@@ -1,8 +1,9 @@
 use egui::Rect;
+use serde::{Deserialize, Serialize};
 
 pub type PaneId = u64;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 pub enum Axis {
     Horizontal,
     Vertical,
@@ -16,7 +17,7 @@ pub enum Direction {
     Right,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Deserialize, Serialize)]
 pub enum Layout {
     Pane(PaneId),
     Split {
@@ -63,6 +64,17 @@ pub fn nearest(direction: Direction, source: Rect, rects: &[Rect]) -> Option<usi
 }
 
 impl Layout {
+    fn rename(&mut self, new: &impl Fn(PaneId) -> Option<PaneId>) -> Option<()> {
+        match self {
+            Self::Pane(id) => *id = new(*id)?,
+            Self::Split { first, second, .. } => {
+                first.rename(new)?;
+                second.rename(new)?;
+            }
+        }
+        Some(())
+    }
+
     pub fn split(&mut self, target: PaneId, new: PaneId, axis: Axis) -> bool {
         match self {
             Self::Pane(id) if *id == target => {
@@ -181,6 +193,7 @@ impl Layout {
     }
 }
 
+#[derive(Deserialize, Serialize)]
 pub struct Tab {
     pub id: u64,
     pub root: Option<Layout>,
@@ -203,6 +216,22 @@ impl Tab {
             last_active_float: None,
             zoomed: false,
         }
+    }
+    /// Give the tab and its panes new IDs, as it moves to another window. Returns
+    /// nothing if it holds a pane without one.
+    pub fn rename(mut self, id: u64, new: &impl Fn(PaneId) -> Option<PaneId>) -> Option<Self> {
+        self.id = id;
+        if let Some(root) = &mut self.root {
+            root.rename(new)?;
+        }
+        for pane in &mut self.floats {
+            *pane = new(*pane)?;
+        }
+        self.active = new(self.active)?;
+        if let Some((pane, _)) = &mut self.last_active_float {
+            *pane = new(*pane)?;
+        }
+        self.ids().contains(&self.active).then_some(self)
     }
     pub fn ids(&self) -> Vec<PaneId> {
         let mut ids = vec![];
